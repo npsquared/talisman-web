@@ -157,7 +157,12 @@ export class TalismanLink {
     return p;
   }
 
-  waitAccepted() { return this.acceptedPromise; }
+  // A new browser is accepted by the BOOT press (the ACCEPTED event). A paired browser gets no
+  // event: the first reply that decrypts proves the keys, so ask for INFO to get one.
+  async waitAccepted() {
+    if (this.paired && !this.accepted) await this.request(CMD.INFO);
+    return this.acceptedPromise;
+  }
 
   async sendFrame(payload) {
     const f = new Uint8Array(2 + payload.length);
