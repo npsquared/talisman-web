@@ -156,7 +156,16 @@ async function connect(kind, device) {
       btn('Cancel', () => { S.closing = true; link.close(); screenConnect(); }, 'ghost'),
     )));
   }
-  await link.waitAccepted();
+  try {
+    await (r.paired ? withTimeout(link.waitAccepted(), 8000, 'Talisman didn’t answer. Unplug it, plug it back in, and try again.') : link.waitAccepted());
+  } catch (e) {
+    // a saved key the stick can't read: drop it, so the next try asks for a BOOT press instead
+    if (pairing && /keys did not match/.test(e.message || '')) {
+      await forgetPairing(t.id).catch(() => {});
+      throw new Error('This browser’s saved key no longer works on Talisman. Connect again and press BOOT.');
+    }
+    throw e;
+  }
   await link.request(CMD.SET_TIME, [[T.TIME, { u64: Math.floor(Date.now() / 1000) }]]).catch(() => {});
   await refresh();
 }
