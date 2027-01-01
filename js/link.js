@@ -5,8 +5,10 @@ const subtle = globalThis.crypto.subtle;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-export const MSG = { HELLO: 0x01, DATA: 0x02, HELLO_REPLY: 0x81, ERROR: 0x8f };
-export const HF = { SET_UP: 1, UNLOCKED: 2, PAIRED: 4 };
+export const MSG = { HELLO: 0x01, DATA: 0x02, REVEAL: 0x03, HELLO_REPLY: 0x81, READY: 0x83, ERROR: 0x8f };
+export const PROTO_VERSION = 2;
+const NO_MATCH = 0xff;
+const MAX_TAGS = 4;
 export const CMD = {
   INFO: 0x01, SETUP: 0x02, UNLOCK: 0x03, LOCK: 0x04, CHANGE_PW: 0x05, SET_TIME: 0x06, SETTINGS: 0x07,
   PAIR: 0x08, PAIRS: 0x09, UNPAIR: 0x0a, FACTORY_RESET: 0x0b,
@@ -20,13 +22,18 @@ export const ST = {
 };
 export const T = {
   STATE: 0x01, COUNT: 0x02, CAPACITY: 0x03, VERSION: 0x04, NAME: 0x05, TIME_OK: 0x06, FAILS: 0x07, WAIT: 0x08,
-  AUTOLOCK: 0x09, PRESS_TO_TYPE: 0x0a, PAIRED: 0x0b, KDF_ITERS: 0x0c, ORIENT: 0x0d,
+  AUTOLOCK: 0x09, PRESS_TO_TYPE: 0x0a, PAIRED: 0x0b, KDF_ITERS: 0x0c, ORIENT: 0x0d, BLUETOOTH: 0x0e,
   PASSWORD: 0x10, NEW_PASSWORD: 0x11, TIME: 0x12, LABEL: 0x13, PAIR_ID: 0x14, PAIR_KEY: 0x15, OFFSET: 0x16, NEXT: 0x17,
   ID: 0x20, TITLE: 0x21, USER: 0x22, PASS: 0x23, URL: 0x24, NOTES: 0x25, HAS_TOTP: 0x26, TOTP_SECRET: 0x27,
   TOTP_DIGITS: 0x28, TOTP_PERIOD: 0x29, TOTP_ALGO: 0x2a, CODE: 0x2b, REMAIN: 0x2c, WHAT: 0x2d,
 };
 export const TYPE = { USER: 1, PASS: 2, LOGIN: 3, CODE: 4 };
-export const LINK_ERR = { 1: 'version mismatch', 2: 'bad hello', 3: 'keys did not match', 4: 'not accepted on the device', 5: 'busy' };
+export const LINK_ERR = { 1: 'version mismatch', 2: 'bad hello', 3: 'keys did not match', 4: 'not accepted on the device', 5: 'busy, try again in a moment' };
+
+// Thrown when the stick speaks an older link protocol (firmware before 0.2.0).
+export class OldFirmwareError extends Error {
+  constructor() { super('This Talisman has older firmware. Update it to 0.2.0 or newer to use this web app.'); this.oldFirmware = true; }
+}
 
 const STATUS_TEXT = {
   1: 'Bad request', 2: 'Talisman is locked', 3: 'Talisman is not set up yet', 4: 'Talisman is already set up',
@@ -128,10 +135,11 @@ function nonce(dir, seq) {
 
 // transport: { write(Uint8Array): Promise, onData: set by the link, close(): void }
 export class TalismanLink {
-  constructor(transport, { pairId = null, pairKey = null } = {}) {
+  // pairings: [{ id, key }], newest first; the stick picks the one it knows (at most 4 are offered)
+  constructor(transport, { pairings = [] } = {}) {
     this.t = transport;
-    this.pairId = pairId || new Uint8Array(8);
-    this.pairKey = pairKey;
+    this.pairings = pairings.slice(0, MAX_TAGS);
+    this.pairing = null;
     this.rx = new Uint8Array(0);
     this.pending = new Map();
     this.nextId = 1;
@@ -146,14 +154,17 @@ export class TalismanLink {
     t_bind(this);
   }
 
-  // Resolves with { flags, name, code, paired } once the device replied; call waitAccepted() next.
+  // Handshake (protocol v2): HELLO carries only a commitment to our key, so the stick's key is
+  // fixed before ours is seen; REVEAL then sends our key and a tag for each pairing we hold.
+  // Resolves with { code, paired, pairing } once the stick is READY; call waitAccepted() next.
   async hello() {
     this.ecdh = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
     this.clientPub = new Uint8Array(await subtle.exportKey('raw', this.ecdh.publicKey));
+    this.commit = await sha256(concat(enc.encode('TLNK2 commit'), this.clientPub));
     const p = new Promise((resolve, reject) => { this.helloWait = { resolve, reject }; });
     this.acceptedPromise = new Promise((resolve, reject) => { this.acceptWait = { resolve, reject }; });
     this.acceptedPromise.catch(() => {});
-    await this.sendFrame(concat(Uint8Array.of(MSG.HELLO, 1), this.clientPub, this.pairId));
+    await this.sendFrame(concat(Uint8Array.of(MSG.HELLO, PROTO_VERSION), this.commit));
     return p;
   }
 
@@ -185,7 +196,12 @@ export class TalismanLink {
 
   async onFrame(f) {
     if (f[0] === MSG.HELLO_REPLY) return this.onHelloReply(f);
-    if (f[0] === MSG.ERROR) return this.fail(new Error(`Talisman closed the link: ${LINK_ERR[f[1]] || f[1]}`));
+    if (f[0] === MSG.READY) return this.onReady(f);
+    if (f[0] === MSG.ERROR) {
+      // a stick from before 0.2.0 doesn't understand our HELLO
+      if (!this.devPub && (f[1] === 1 || f[1] === 2)) return this.fail(new OldFirmwareError());
+      return this.fail(new Error(`Talisman closed the link: ${LINK_ERR[f[1]] || f[1]}`));
+    }
     if (f[0] !== MSG.DATA || !this.kd2c) return;
     const seq = f[1] | (f[2] << 8) | (f[3] << 16) | (f[4] << 24);
     if (seq !== this.seqRx) throw new Error('out of order message');
@@ -216,27 +232,38 @@ export class TalismanLink {
   }
 
   async onHelloReply(f) {
-    const devPub = f.subarray(2, 67);
-    const flags = f[67];
-    const name = dec.decode(f.subarray(69, 69 + f[68]));
-    const pubKey = await subtle.importKey('raw', devPub, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    if (this.devPub || f.length !== 2 + 65) throw new Error('bad reply from Talisman');
+    if (f[1] !== PROTO_VERSION) throw new OldFirmwareError();
+    this.devPub = f.slice(2, 67);
+    const msg = concat(enc.encode('TLNK2 pair'), this.commit, this.devPub);
+    const tags = [];
+    for (const pr of this.pairings) {
+      const k = await subtle.importKey('raw', pr.key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      tags.push(new Uint8Array(await subtle.sign('HMAC', k, msg)).subarray(0, 16));
+    }
+    await this.sendFrame(concat(Uint8Array.of(MSG.REVEAL), this.clientPub, Uint8Array.of(tags.length), ...tags));
+  }
+
+  async onReady(f) {
+    if (!this.devPub || this.kd2c || f.length !== 2) throw new Error('bad reply from Talisman');
+    const match = f[1];
+    if (match !== NO_MATCH && match >= this.pairings.length) throw new Error('bad reply from Talisman');
+    this.paired = match !== NO_MATCH;
+    this.pairing = this.paired ? this.pairings[match] : null;
+    const pubKey = await subtle.importKey('raw', this.devPub, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
     const z = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: pubKey }, this.ecdh.privateKey, 256));
-    const th = await sha256(concat(enc.encode('TLNK1'), this.clientPub, devPub, this.pairId));
-    this.paired = !!(flags & HF.PAIRED);
-    if (this.paired && !this.pairKey) throw new Error('device says paired, but no pair key here');
-    const ikm = this.paired ? concat(z, this.pairKey) : z;
+    const th = await sha256(concat(enc.encode('TLNK2'), this.commit, this.clientPub, this.devPub, Uint8Array.of(match)));
+    const ikm = this.paired ? concat(z, this.pairing.key) : z;
     const hk = await subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
     const okm = new Uint8Array(await subtle.deriveBits(
-      { name: 'HKDF', hash: 'SHA-256', salt: th, info: enc.encode('talisman link v1') }, hk, 512));
+      { name: 'HKDF', hash: 'SHA-256', salt: th, info: enc.encode('talisman link v2') }, hk, 512));
     this.kc2d = await subtle.importKey('raw', okm.subarray(0, 32), 'AES-GCM', false, ['encrypt']);
     this.kd2c = await subtle.importKey('raw', okm.subarray(32, 64), 'AES-GCM', false, ['decrypt']);
     const ch = await sha256(concat(enc.encode('talisman code'), th));
     const c = (((ch[0] << 24) >>> 0) + (ch[1] << 16) + (ch[2] << 8) + ch[3]) % 1000000;
     const s = String(c).padStart(6, '0');
     this.code = `${s.slice(0, 3)} ${s.slice(3)}`;
-    this.flags = flags;
-    this.name = name;
-    this.helloWait?.resolve({ flags, name, code: this.code, paired: this.paired });
+    this.helloWait?.resolve({ code: this.code, paired: this.paired, pairing: this.pairing });
   }
 
   // Send a command; resolves with the response Fields or rejects with TalismanError.
