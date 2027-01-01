@@ -8,7 +8,7 @@ import {
 import {
   hasBluetooth, hasUsb, pickBluetooth, pickUsb, findKnownUsb, openKnownUsb, watchUsb, bluetoothAvailable,
 } from './transports.js';
-import { getPairing, setPairing, forgetPairing } from './store.js';
+import { allPairings, addPairing, forgetPairing } from './store.js';
 import { sealBackup, openBackup } from './backup.js';
 
 const app = document.getElementById('app');
@@ -18,7 +18,7 @@ const toastEl = document.getElementById('toast');
 
 const S = {
   link: null, transport: null, info: null, entries: [], filter: '',
-  wasPaired: false, remember: true, closing: false,
+  wasPaired: false, remember: false, closing: false,
 };
 
 // ---------- tiny DOM helpers (text is always set with textContent) ----------
@@ -43,6 +43,19 @@ const show = (...nodes) => app.replaceChildren(...nodes);
 const btn = (text, onclick, cls = '') => h('button', { class: `btn ${cls}`, type: 'button', onclick }, text);
 const field = (label, input) => h('label', { class: 'field' }, h('span', {}, label), input);
 
+// Copied passwords and codes are wiped from the clipboard after 30 s. Browsers only let a page
+// write the clipboard while it has focus, so if it doesn't then, it is wiped when focus returns.
+const CLIPBOARD_CLEAR_MS = 30000;
+let clipTimer;
+async function copySecret(text) {
+  await navigator.clipboard.writeText(text);
+  clearTimeout(clipTimer);
+  clipTimer = setTimeout(clearClipboard, CLIPBOARD_CLEAR_MS);
+}
+function clearClipboard() {
+  navigator.clipboard.writeText('').catch(() => window.addEventListener('focus', clearClipboard, { once: true }));
+}
+
 let toastTimer;
 function toast(text, bad = false, ms = 3500) {
   toastEl.textContent = text;
@@ -52,7 +65,7 @@ function toast(text, bad = false, ms = 3500) {
   toastTimer = setTimeout(() => { toastEl.hidden = true; }, ms);
 }
 
-const NOT_FOUND = 'No Talisman found. Plug it into this device, or for Bluetooth make sure it is powered and close by, then try again.';
+const NOT_FOUND = 'No Talisman found. Plug it into this device, or for Bluetooth make sure it is powered and close by and press BOOT on it (Bluetooth stays on for 2 minutes after that, after plugging it in, or after a browser disconnects), then try again.';
 
 function errText(e) {
   if (e instanceof TalismanError) return e.message;
@@ -139,18 +152,17 @@ async function connect(kind, device) {
     t = kind === 'ble' ? await pickBluetooth() : kind === 'usb-known' ? await openKnownUsb(device) : await pickUsb();
   } finally { S.connecting = false; }
   stopWatch();
-  const pairing = await getPairing(t.id);
-  const link = new TalismanLink(t, pairing ? { pairId: pairing.id, pairKey: pairing.key } : {});
+  const link = new TalismanLink(t, { pairings: await allPairings() });
   S.link = link; S.transport = t; S.closing = false;
   link.onClose = (e) => { if (S.link === link) { S.link = null; closeDialog(); if (!S.closing) screenConnect(errText(e)); } };
   link.onEvent = (kind) => { if (kind === EVT.LOCKED && S.link === link) { closeDialog(); refresh().catch(() => {}); } };
   const r = await withTimeout(link.hello(), 8000, 'Talisman didn’t answer. Unplug it, plug it back in, and try again.');
   S.wasPaired = r.paired;
+  S.pairing = r.pairing;
   if (!r.paired) {
-    if (pairing) await forgetPairing(t.id);     // the stick no longer knows this browser
     show(h('div', { class: 'center' }, h('div', { class: 'card' },
       h('h1', {}, 'Press BOOT on Talisman'),
-      h('p', { class: 'muted' }, `Check that ${r.name || 'Talisman'} shows this code:`),
+      h('p', { class: 'muted' }, 'Check that Talisman shows this code:'),
       h('div', { class: 'code gold' }, r.code),
       h('p', { class: 'muted small' }, 'Only press BOOT if the codes match. You have a minute.'),
       btn('Cancel', () => { S.closing = true; link.close(); screenConnect(); }, 'ghost'),
@@ -160,14 +172,20 @@ async function connect(kind, device) {
     await (r.paired ? withTimeout(link.waitAccepted(), 8000, 'Talisman didn’t answer. Unplug it, plug it back in, and try again.') : link.waitAccepted());
   } catch (e) {
     // a saved key the stick can't read: drop it, so the next try asks for a BOOT press instead
-    if (pairing && /keys did not match/.test(e.message || '')) {
-      await forgetPairing(t.id).catch(() => {});
+    if (r.pairing && /keys did not match/.test(e.message || '')) {
+      await forgetPairing(r.pairing.id).catch(() => {});
       throw new Error('This browser’s saved key no longer works on Talisman. Connect again and press BOOT.');
     }
     throw e;
   }
-  await link.request(CMD.SET_TIME, [[T.TIME, { u64: Math.floor(Date.now() / 1000) }]]).catch(() => {});
+  await syncClock();
   await refresh();
+}
+
+// The stick has no battery clock. Before the password it only takes a clock that isn't set
+// yet or a small nudge, so the clock is sent again right after unlocking.
+function syncClock() {
+  return S.link?.request(CMD.SET_TIME, [[T.TIME, { u64: Math.floor(Date.now() / 1000) }]]).catch(() => {});
 }
 
 function disconnect() {
@@ -201,7 +219,8 @@ async function maybePair() {
   try {
     const label = `${navigator.userAgentData?.platform || navigator.platform || 'Browser'} browser`.slice(0, 32);
     const f = await S.link.request(CMD.PAIR, [[T.LABEL, label]]);
-    await setPairing(S.transport.id, { id: f.raw(T.PAIR_ID), key: f.raw(T.PAIR_KEY), label, at: Date.now() });
+    S.pairing = { id: f.raw(T.PAIR_ID).slice(), key: f.raw(T.PAIR_KEY).slice(), label, at: Date.now() };
+    await addPairing(S.pairing);
     S.wasPaired = true;
   } catch (e) { toast(`Couldn’t remember this browser: ${errText(e)}`, true); }
 }
@@ -210,7 +229,7 @@ function rememberBox() {
   if (S.wasPaired) return null;
   const cb = h('input', { type: 'checkbox', checked: S.remember, onchange: (e) => { S.remember = e.target.checked; } });
   return h('label', { class: 'check' }, cb,
-    h('span', {}, 'Remember this browser, so next time it connects without a BOOT press (the master password is still needed).'));
+    h('span', {}, 'Remember this browser, so next time it connects without a BOOT press (the master password is still needed). Leave it off on a shared computer.'));
 }
 
 // ---------- set up / unlock ----------
@@ -227,6 +246,7 @@ function screenSetup() {
     try {
       await S.link.request(CMD.SETUP, [[T.PASSWORD, pw.value]]);
       pw.value = pw2.value = '';
+      await syncClock();
       await maybePair();
       await refresh();
     } catch (e) { err.textContent = errText(e); }
@@ -251,6 +271,7 @@ function screenUnlock() {
     try {
       await S.link.request(CMD.UNLOCK, [[T.PASSWORD, pw.value]]);
       pw.value = '';
+      await syncClock();
       await maybePair();
       await refresh();
     } catch (e) {
@@ -363,7 +384,7 @@ async function showCode(e) {
   openDialog(h('div', { class: 'stack' },
     h('h2', {}, e.title), codeEl, h('div', { class: 'bar' }, fill), left,
     h('div', { class: 'row' },
-      btn('Copy', async () => { await navigator.clipboard.writeText(cur); toast('Code copied'); }, 'primary'),
+      btn('Copy', async () => { await copySecret(cur); toast('Code copied'); }, 'primary'),
       btn('Close', closeDialog, 'ghost')),
   ));
   dlg.addEventListener('close', () => clearInterval(timer), { once: true });
@@ -396,7 +417,7 @@ async function editEntry(summary) {
 
   const toggle = btn('Show', () => { pass.type = pass.type === 'password' ? 'text' : 'password'; toggle.textContent = pass.type === 'password' ? 'Show' : 'Hide'; }, 'icon');
   const gen = btn('New', () => { pass.value = genPassword(); pass.type = 'text'; toggle.textContent = 'Hide'; }, 'icon');
-  const copy = btn('Copy', async () => { await navigator.clipboard.writeText(pass.value); toast('Password copied'); }, 'icon');
+  const copy = btn('Copy', async () => { await copySecret(pass.value); toast('Password copied, cleared in 30 s'); }, 'icon');
   const rm = e.hasTotp ? h('label', { class: 'check' }, h('input', { type: 'checkbox', onchange: (ev) => { removeTotp = ev.target.checked; } }), h('span', {}, 'Remove 2FA from this login')) : null;
 
   const save = async (ev) => busy(ev.currentTarget, async () => {
@@ -448,6 +469,7 @@ async function readInfo() {
     state: f.num(T.STATE), count: f.num(T.COUNT), capacity: f.num(T.CAPACITY), version: f.str(T.VERSION),
     name: f.str(T.NAME), fails: f.num(T.FAILS), wait: f.num(T.WAIT), autolock: f.num(T.AUTOLOCK),
     pressToType: !!f.num(T.PRESS_TO_TYPE), orient: f.num(T.ORIENT), paired: !!f.num(T.PAIRED),
+    bluetooth: f.num(T.BLUETOOTH) !== 0,
   });
 }
 
@@ -458,6 +480,7 @@ async function screenSettings() {
   const autolock = h('select', {}, ...[0, 1, 5, 10, 15, 30, 60, 120].map((m) =>
     h('option', { value: String(m), selected: m === i.autolock }, m === 0 ? 'Never' : `After ${m} min`)));
   const ptt = h('input', { type: 'checkbox', checked: i.pressToType });
+  const bt = h('input', { type: 'checkbox', checked: i.bluetooth });
   const orient = h('select', {},
     h('option', { value: '0', selected: i.orient !== 1 }, 'USB plug on the right'),
     h('option', { value: '1', selected: i.orient === 1 }, 'USB plug on the left'));
@@ -465,7 +488,7 @@ async function screenSettings() {
   const saveSettings = async (ev) => busy(ev.currentTarget, async () => {
     try {
       await S.link.request(CMD.SETTINGS, [[T.NAME, name.value.trim() || 'Talisman'], [T.AUTOLOCK, { u16: Number(autolock.value) }],
-        [T.PRESS_TO_TYPE, ptt.checked ? 1 : 0], [T.ORIENT, Number(orient.value)]]);
+        [T.PRESS_TO_TYPE, ptt.checked ? 1 : 0], [T.ORIENT, Number(orient.value)], [T.BLUETOOTH, bt.checked ? 1 : 0]]);
       await readInfo();
       renderTop();
       toast('Settings saved');
@@ -475,14 +498,14 @@ async function screenSettings() {
   const pairsBox = h('div', { class: 'stack' });
   const loadPairs = async () => {
     const f = await S.link.request(CMD.PAIRS);
-    const mine = await getPairing(S.transport.id);
+    const mine = S.pairing;
     const rows = f.groups(T.PAIR_ID).map((g) => {
       const id = g.raw(T.PAIR_ID);
       const isMe = mine && mine.id && id.every((b, k) => b === mine.id[k]);
       return h('div', { class: 'row' }, h('div', { class: 'grow' }, g.str(T.LABEL), isMe ? h('span', { class: 'badge' }, 'this browser') : null),
         btn('Remove', async () => {
           await S.link.request(CMD.UNPAIR, [[T.PAIR_ID, id]]);
-          if (isMe) { await forgetPairing(S.transport.id); S.wasPaired = false; }
+          if (isMe) { await forgetPairing(id); S.pairing = null; S.wasPaired = false; }
           await loadPairs();
         }, 'icon danger ghost'));
     });
@@ -498,6 +521,7 @@ async function screenSettings() {
       field('Lock by itself', autolock),
       field('Screen', orient),
       h('label', { class: 'check' }, ptt, h('span', {}, 'Ask for a BOOT press before typing (recommended over Bluetooth)')),
+      h('label', { class: 'check' }, bt, h('span', {}, 'Bluetooth. Turn it off if you only use USB; Talisman then can’t be seen over the air at all.')),
       msg,
       h('div', { class: 'row' }, btn('Save', saveSettings, 'primary'), h('span', { class: 'muted small' }, `Firmware ${i.version} · ${i.count} of ${i.capacity} logins`)),
     ),
@@ -548,7 +572,8 @@ function confirmReset() {
         ev.currentTarget.textContent = 'Press BOOT on Talisman…';
         try {
           await S.link.request(CMD.FACTORY_RESET);
-          await forgetPairing(S.transport.id);
+          await forgetPairing(S.pairing?.id);
+          S.pairing = null;
           S.wasPaired = false;
           closeDialog();
           toast('Talisman was erased');
